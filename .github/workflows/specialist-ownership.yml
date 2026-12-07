@@ -2,7 +2,7 @@ name: Public biotech specialist ownership
 on:
   workflow_dispatch:
   schedule:
-    - cron: '28 11,16 * * 1-5'
+    - cron: '28 */4 * * *'
   push:
     paths:
       - '.github/workflows/specialist-ownership.yml'
