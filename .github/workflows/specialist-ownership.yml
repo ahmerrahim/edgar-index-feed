@@ -17,8 +17,9 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 30
     steps:
+      - uses: actions/checkout@v4
       - name: Verify public SEC filings and assemble ownership history
         env:
           SEC_EDGAR_CONTACT: ${{ secrets.SEC_EDGAR_CONTACT }}
@@ -40,6 +41,17 @@ jobs:
               "1263508": "Baker Bros. Advisors",
               "1346824": "RA Capital Management",
               "1224962": "Perceptive Advisors",
+              "1055951": "OrbiMed Advisors",
+              "1009258": "Deerfield Management",
+              "1587114": "EcoR1 Capital",
+              "1704132": "Foresite Capital IV",
+              "1792206": "Foresite Capital V",
+              "2013341": "Foresite Capital VI",
+              "1493215": "RTW Investments",
+              "1425738": "Redmile Group",
+              "1674712": "Vivo Capital",
+              "1633313": "Avoro Capital Advisors",
+              "1274173": "Janus Henderson Group",
           }
           ARCHIVE = "https://www.sec.gov/Archives/edgar/data"
           SUBMISSIONS = "https://data.sec.gov/submissions"
@@ -52,8 +64,8 @@ jobs:
               headers = {"User-Agent": f"Biotech Public Ownership Archive {contact}", "Accept-Encoding": "identity"}
               req = urllib.request.Request(url, headers=headers)
               with urllib.request.urlopen(req, timeout=24) as response:
-                  data = response.read(8_000_001)
-              if len(data) > 8_000_000:
+                  data = response.read(32_000_001)
+              if len(data) > 32_000_000:
                   raise ValueError("SEC response too large")
               return data
 
@@ -100,8 +112,9 @@ jobs:
               if not re.fullmatch(r"[\w.-]+\.xml", primary):
                   raise ValueError("Unexpected SEC cover filename")
               cover = xml(fetch(f"{folder}/{primary}", contact))
-              if recent["form"][i].endswith("/A") and local(cover, "amendmentType").upper() != "RESTATEMENT":
-                  return None
+              amendment = local(cover, "amendmentType").upper() if recent["form"][i].endswith("/A") else "ORIGINAL"
+              if str(int(local(cover, "cik"))) != str(int(cik)) or amendment not in ("ORIGINAL","RESTATEMENT","NEW HOLDINGS"):
+                  raise ValueError("Unexpected filer or amendment type")
               period = ymd(local(cover, "reportCalendarOrQuarter") or recent["reportDate"][i])
               listing = json.loads(fetch(f"{folder}/index.json", contact))["directory"]["item"]
               candidates = sorted((x["name"] for x in listing if re.fullmatch(r"[\w.-]+\.xml", x["name"])
@@ -116,7 +129,7 @@ jobs:
                   value = int(local(cover, "tableValueTotal"))
                   if sum(x["value"] for x in positions.values()) != value:
                       raise ValueError("SEC values disagree with the cover page")
-                  return {"period": period, "filed": recent["filingDate"][i], "accession": accession,
+                  return {"amendment": amendment, "period": period, "filed": recent["filingDate"][i], "accession": accession,
                           "url": f"{folder}/{accession}-index.htm", "table": table_url,
                           "total": value, "position_count": expected, "positions": positions}
               raise ValueError("No complete SEC information table")
@@ -144,18 +157,41 @@ jobs:
               result = {"version": 1, "checked": as_of.isoformat(), "managers": []}
               for cik, manager in MANAGERS.items():
                   recent = json.loads(fetch(f"{SUBMISSIONS}/CIK{cik.zfill(10)}.json", contact))["filings"]["recent"]
-                  quarterly = {}
+                  groups = defaultdict(list)
                   for i, form in enumerate(recent["form"]):
-                      if form not in ("13F-HR", "13F-HR/A") or recent["reportDate"][i] in quarterly:
-                          continue
-                      quarter = parse_quarter(recent, i, cik, contact)
-                      if quarter:
-                          quarterly.setdefault(quarter["period"], quarter)
-                      if len(quarterly) == 2:
-                          break
-                  if len(quarterly) != 2:
-                      raise ValueError("Need two complete comparable SEC quarters for " + manager)
-                  latest, prior = [quarterly[d] for d in sorted(quarterly, reverse=True)]
+                      if form in ("13F-HR","13F-HR/A"):
+                          groups[recent["reportDate"][i]].append((recent,cik,i))
+                  if cik == "1274173" and "2026-06-30" not in groups:
+                      parent = json.loads(fetch(f"{SUBMISSIONS}/CIK0002146052.json", contact))["filings"]["recent"]
+                      i = parent["accessionNumber"].index("0001085146-26-000611")
+                      groups["2026-06-30"].append((parent,"2146052",i))
+                  periods = sorted(groups, reverse=True)[:2]
+                  if len(periods) != 2 or (dt.date.fromisoformat(periods[0])-dt.date.fromisoformat(periods[1])).days not in range(89,93):
+                      raise ValueError("Nonconsecutive reporting quarters for "+manager)
+                  quarters = []
+                  for period in periods:
+                      combined = None
+                      for filing, owner, i in sorted(groups[period],key=lambda row:(row[0]["filingDate"][row[2]],row[0]["accessionNumber"][row[2]])):
+                          part = parse_quarter(filing,i,owner,contact)
+                          if part["period"] != period:
+                              raise ValueError("Reporting period mismatch")
+                          if part["amendment"] in ("ORIGINAL","RESTATEMENT"):
+                              combined = part
+                          else:
+                              if combined is None:
+                                  raise ValueError("Missing original")
+                              for key, position in part["positions"].items():
+                                  if key in combined["positions"]:
+                                      for field in ("shares","value"):
+                                          combined["positions"][key][field] += position[field]
+                                  else:
+                                      combined["positions"][key] = position
+                              for field in ("position_count","total"):
+                                  combined[field] += part[field]
+                              for field in ("accession","url","filed"):
+                                  combined[field] = part[field]
+                      quarters.append(combined)
+                  latest, prior = quarters
                   current, previous = latest.pop("positions"), prior.pop("positions")
                   holdings = []
                   for key in set(current) | set(previous):
@@ -187,6 +223,17 @@ jobs:
               if "@" not in contact or "\n" in contact:
                   raise SystemExit("SEC administrative contact required")
               result = build(contact, dt.date.today())
+              import csv
+              folder = Path("holdings")
+              folder.mkdir(exist_ok=True)
+              for m in result["managers"]:
+                  q = m["latest"]
+                  with (folder / (m["cik"] + ".csv")).open("w",newline="") as stream:
+                      writer = csv.writer(stream)
+                      writer.writerow(["Manager","Quarter end","Issuer","CUSIP","Security class","Unit / option","Reported units","Reported USD","Filing link","Provenance","Filed date","Accession"])
+                      for pos in m["holdings"]:
+                          if pos["shares"] or pos["value"]:
+                              writer.writerow([m["name"],q["period"],pos["issuer"],"CUSIP-"+pos["cusip"],pos["kind"],pos["units"]+(" · "+pos["option"] if pos["option"] else ""),pos["shares"],pos["value"],q["url"],"SEC XML reconciled",q["filed"],q["accession"]])
               args.output.write_text(json.dumps(result, separators=(",", ":")) + "\n")
               for manager in result["managers"]:
                   print(manager["name"], manager["latest"]["period"], manager["latest"]["position_count"], "reported entries")
@@ -204,4 +251,15 @@ jobs:
             gh release upload specialist-ownership specialist-ownership.json --clobber
           else
             gh release create specialist-ownership specialist-ownership.json --title 'Public SEC specialist ownership' --notes 'Verified public 13F position changes and recent beneficial ownership filings.'
+          fi
+
+      - name: Publish reconciled position tables
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add holdings
+          if ! git diff --cached --quiet; then
+            git commit -m 'Update reconciled public 13F holdings'
+            git pull --rebase origin main
+            git push origin HEAD:main
           fi
